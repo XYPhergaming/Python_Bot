@@ -247,6 +247,7 @@ async def telegram_webhook(
     await process_message(update)
     return JSONResponse(content={"ok": True})
 
+# Root health check (won't work after rename, but harmless)
 @app.get("/")
 async def health():
     return {"status": "ok", "model": OPENROUTER_MODEL}
