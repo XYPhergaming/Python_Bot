@@ -14,9 +14,7 @@ from pydantic import BaseModel
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
-OPENROUTER_MODEL = os.environ.get(
-    "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"
-)
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "openrouter/free")
 
 TELEGRAM_API_BASE = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -24,7 +22,6 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 chat_history: Dict[int, List[Dict[str, str]]] = {}
 MAX_HISTORY = 6
 
-# redirect_slashes=False is critical on Vercel to avoid 404/307 loops
 app = FastAPI(title="Telegram OpenRouter Bot", redirect_slashes=False)
 logger = logging.getLogger("uvicorn.error")
 
@@ -34,7 +31,7 @@ logger = logging.getLogger("uvicorn.error")
 class TelegramUser(BaseModel):
     id: int
     is_bot: bool
-    first_name: str
+    first_name: Optional[str] = None
     username: Optional[str] = None
 
 class TelegramChat(BaseModel):
@@ -66,13 +63,24 @@ async def verify_webhook_secret(
         raise HTTPException(status_code=401, detail="Invalid secret token")
 
 # ---------------------------------------------------------------------------
+# Safe MarkdownV2 escape (never fails on None or non-str)
+# ---------------------------------------------------------------------------
+def escape_markdown_v2(text: Any) -> str:
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    escape_chars = r"_*[]()~`>#+-=|{}.!"
+    return re.sub(f"([{re.escape(escape_chars)}])", r"\\\1", text)
+
+# ---------------------------------------------------------------------------
 # Telegram helpers
 # ---------------------------------------------------------------------------
 async def send_telegram_message(
     chat_id: int,
-    text: str,
+    text: Optional[str],
     parse_mode: str = "MarkdownV2",
 ) -> bool:
+    if not isinstance(text, str) or not text:
+        text = "(empty response)"
     chunks = [text[i : i + 4000] for i in range(0, len(text), 4000)]
     async with httpx.AsyncClient(timeout=10.0) as client:
         for chunk in chunks:
@@ -109,13 +117,6 @@ async def send_typing_action(chat_id: int):
             )
     except Exception as e:
         logger.warning(f"Failed to send typing action: {e}")
-
-# ---------------------------------------------------------------------------
-# MarkdownV2 escape
-# ---------------------------------------------------------------------------
-def escape_markdown_v2(text: str) -> str:
-    escape_chars = r"_*[]()~`>#+-=|{}.!"
-    return re.sub(f"([{re.escape(escape_chars)}])", r"\\\1", text)
 
 # ---------------------------------------------------------------------------
 # OpenRouter call
@@ -155,9 +156,10 @@ async def call_openrouter(
 # ---------------------------------------------------------------------------
 # Command handlers
 # ---------------------------------------------------------------------------
-async def handle_start(chat_id: int, user_name: str):
+async def handle_start(chat_id: int, user_name: Optional[str]):
+    safe_name = user_name if isinstance(user_name, str) and user_name else "friend"
     text = (
-        f"Hello, *{escape_markdown_v2(user_name)}*!\n\n"
+        f"Hello, *{escape_markdown_v2(safe_name)}*!\n\n"
         "I am an AI assistant powered by OpenRouter. You can:\n"
         "- Send any message to chat with me.\n"
         "- Use /clear to reset our conversation.\n"
@@ -184,11 +186,12 @@ async def handle_model(chat_id: int):
 # ---------------------------------------------------------------------------
 async def process_message(update: TelegramUpdate):
     message = update.message
-    if not message or not message.text:
+    if not message or not isinstance(message.text, str) or not message.text:
         return
+
     chat_id = message.chat.id
     user = message.from_user
-    user_name = user.first_name if user else "User"
+    user_name = user.first_name if user and user.first_name else "friend"
     text = message.text.strip()
 
     if text.startswith("/start"):
@@ -222,11 +225,26 @@ async def process_message(update: TelegramUpdate):
 
     try:
         response_json = await call_openrouter(history, OPENROUTER_MODEL)
-        ai_reply = response_json["choices"][0]["message"]["content"]
+
+        # Defensive parsing: OpenRouter sometimes returns choices=None
+        # or message.content=None. Never crash on these.
+        choices = response_json.get("choices") if isinstance(response_json, dict) else None
+        if not choices or not isinstance(choices, list):
+            raise Exception("AI returned an empty response. Please try again.")
+
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        msg_obj = first.get("message") if isinstance(first.get("message"), dict) else {}
+        ai_reply = msg_obj.get("content")
+
+        if not isinstance(ai_reply, str) or not ai_reply.strip():
+            raise Exception("AI returned no text content. Please try again.")
+
         history.append({"role": "assistant", "content": ai_reply})
         chat_history[chat_id] = history
+
         escaped_reply = escape_markdown_v2(ai_reply)
         await send_telegram_message(chat_id, escaped_reply, parse_mode="MarkdownV2")
+
     except Exception as e:
         logger.error(f"OpenRouter error for chat {chat_id}: {e}")
         await send_telegram_message(
@@ -247,7 +265,7 @@ async def telegram_webhook(
     await process_message(update)
     return JSONResponse(content={"ok": True})
 
-# Root health check (won't work after rename, but harmless)
+# Root health check
 @app.get("/")
 async def health():
     return {"status": "ok", "model": OPENROUTER_MODEL}
