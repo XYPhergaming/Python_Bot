@@ -21,11 +21,11 @@ OPENROUTER_MODEL = os.environ.get(
 TELEGRAM_API_BASE = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
-# In-memory sliding-window history, ephemeral on Vercel serverless
 chat_history: Dict[int, List[Dict[str, str]]] = {}
 MAX_HISTORY = 6
 
-app = FastAPI(title="Telegram OpenRouter Bot")
+# redirect_slashes=False is critical on Vercel to avoid 404/307 loops
+app = FastAPI(title="Telegram OpenRouter Bot", redirect_slashes=False)
 logger = logging.getLogger("uvicorn.error")
 
 # ---------------------------------------------------------------------------
@@ -74,7 +74,6 @@ async def send_telegram_message(
     parse_mode: str = "MarkdownV2",
 ) -> bool:
     chunks = [text[i : i + 4000] for i in range(0, len(text), 4000)]
-
     async with httpx.AsyncClient(timeout=10.0) as client:
         for chunk in chunks:
             payload = {
@@ -136,7 +135,6 @@ async def call_openrouter(
         "temperature": 0.7,
         "max_tokens": 1024,
     }
-
     async with httpx.AsyncClient(timeout=30.0) as client:
         try:
             resp = await client.post(OPENROUTER_URL, headers=headers, json=payload)
@@ -188,7 +186,6 @@ async def process_message(update: TelegramUpdate):
     message = update.message
     if not message or not message.text:
         return
-
     chat_id = message.chat.id
     user = message.from_user
     user_name = user.first_name if user else "User"
@@ -217,9 +214,7 @@ async def process_message(update: TelegramUpdate):
                 ),
             }
         ]
-
     history.append({"role": "user", "content": text})
-
     if len(history) > MAX_HISTORY + 1:
         system_msg = history[0]
         recent = history[-(MAX_HISTORY):]
@@ -228,13 +223,10 @@ async def process_message(update: TelegramUpdate):
     try:
         response_json = await call_openrouter(history, OPENROUTER_MODEL)
         ai_reply = response_json["choices"][0]["message"]["content"]
-
         history.append({"role": "assistant", "content": ai_reply})
         chat_history[chat_id] = history
-
         escaped_reply = escape_markdown_v2(ai_reply)
         await send_telegram_message(chat_id, escaped_reply, parse_mode="MarkdownV2")
-
     except Exception as e:
         logger.error(f"OpenRouter error for chat {chat_id}: {e}")
         await send_telegram_message(
@@ -244,9 +236,10 @@ async def process_message(update: TelegramUpdate):
         )
 
 # ---------------------------------------------------------------------------
-# Webhook endpoint
+# Webhook endpoint (both paths registered to survive Vercel slash handling)
 # ---------------------------------------------------------------------------
 @app.post("/api/webhook")
+@app.post("/api/webhook/")
 async def telegram_webhook(
     update: TelegramUpdate,
     _=Depends(verify_webhook_secret),
